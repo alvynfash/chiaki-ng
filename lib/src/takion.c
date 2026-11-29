@@ -261,6 +261,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 		goto error_gkcrypt_local_mutex;
 	takion->tag_remote = 0;
 
+	takion->send_buffer_active = false;
+	ret = chiaki_mutex_init(&takion->send_buffer_active_mutex, false);
+	if(ret != CHIAKI_ERR_SUCCESS)
+		goto error_seq_num_local_mutex;
+
 	takion->enable_crypt = info->enable_crypt;
 	takion->postponed_packets = NULL;
 	takion->postponed_packets_size = 0;
@@ -278,7 +283,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
 		CHIAKI_LOGE(takion->log, "Takion failed to create stop pipe");
-		goto error_seq_num_local_mutex;
+		goto error_send_buffer_active_mutex;
 	}
 
 	if(sock)
@@ -484,6 +489,8 @@ error_sock:
 	}
 error_pipe:
 	chiaki_stop_pipe_fini(&takion->stop_pipe);
+error_send_buffer_active_mutex:
+	chiaki_mutex_fini(&takion->send_buffer_active_mutex);
 error_seq_num_local_mutex:
 	chiaki_mutex_fini(&takion->seq_num_local_mutex);
 error_gkcrypt_local_mutex:
@@ -496,6 +503,7 @@ CHIAKI_EXPORT void chiaki_takion_close(ChiakiTakion *takion)
 	chiaki_stop_pipe_stop(&takion->stop_pipe);
 	chiaki_thread_join(&takion->thread, NULL);
 	chiaki_stop_pipe_fini(&takion->stop_pipe);
+	chiaki_mutex_fini(&takion->send_buffer_active_mutex);
 	chiaki_mutex_fini(&takion->seq_num_local_mutex);
 	chiaki_mutex_fini(&takion->gkcrypt_local_mutex);
 }
@@ -681,6 +689,29 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send(ChiakiTakion *takion, uint8_t *
 	return chiaki_takion_send_raw(takion, buf, buf_size);
 }
 
+/**
+ * Push into the send buffer unless the Takion thread has already finalized it.
+ * Takes ownership of buf.
+ */
+static ChiakiErrorCode takion_send_buffer_push(ChiakiTakion *takion, ChiakiSeqNum32 seq_num, uint8_t *buf, size_t buf_size)
+{
+	ChiakiErrorCode err = chiaki_mutex_lock(&takion->send_buffer_active_mutex);
+	if(err != CHIAKI_ERR_SUCCESS)
+	{
+		free(buf);
+		return err;
+	}
+	if(takion->send_buffer_active)
+		chiaki_takion_send_buffer_push(&takion->send_buffer, seq_num, buf, buf_size);
+	else
+	{
+		free(buf);
+		err = CHIAKI_ERR_DISCONNECTED;
+	}
+	chiaki_mutex_unlock(&takion->send_buffer_active_mutex);
+	return err;
+}
+
 CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *takion, uint8_t chunk_flags, uint16_t channel, uint8_t *buf, size_t buf_size, ChiakiSeqNum32 *seq_num)
 {
 	// TODO: can we make this more memory-efficient?
@@ -773,17 +804,16 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data(ChiakiTakion *taki
 	*(msg_payload + 8) = 0;
 	memcpy(msg_payload + 9, buf, buf_size);
 
+	err = chiaki_takion_send(takion, packet_buf, packet_size, key_pos); // will alter packet_buf with gmac
+	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		err = chiaki_takion_send(takion, packet_buf, packet_size, key_pos); // will alter packet_buf with gmac
-		if(err != CHIAKI_ERR_SUCCESS)
-		{
-			CHIAKI_LOGE(takion->log, "Takion failed to send data packet: %s", chiaki_error_string(err));
-			free(packet_buf);
-			return err;
-		}
-		chiaki_takion_send_buffer_push(&takion->send_buffer, seq_num_val, packet_buf, packet_size);
+		CHIAKI_LOGE(takion->log, "Takion failed to send data packet: %s", chiaki_error_string(err));
+		free(packet_buf);
+		return err;
 	}
-
+	err = takion_send_buffer_push(takion, seq_num_val, packet_buf, packet_size);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
 	if(seq_num)
 		*seq_num = seq_num_val;
 
@@ -871,17 +901,16 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_message_data_cont(ChiakiTakion 
 	*((chiaki_unaligned_uint16_t *)(msg_payload + 6)) = 0;
 	memcpy(msg_payload + 8, buf, buf_size);
 
+	err = chiaki_takion_send(takion, packet_buf, packet_size, key_pos); // will alter packet_buf with gmac
+	if(err != CHIAKI_ERR_SUCCESS)
 	{
-		err = chiaki_takion_send(takion, packet_buf, packet_size, key_pos); // will alter packet_buf with gmac
-		if(err != CHIAKI_ERR_SUCCESS)
-		{
-			CHIAKI_LOGE(takion->log, "Takion failed to send data packet: %s", chiaki_error_string(err));
-			free(packet_buf);
-			return err;
-		}
-		chiaki_takion_send_buffer_push(&takion->send_buffer, seq_num_val, packet_buf, packet_size);
+		CHIAKI_LOGE(takion->log, "Takion failed to send data packet: %s", chiaki_error_string(err));
+		free(packet_buf);
+		return err;
 	}
-
+	err = takion_send_buffer_push(takion, seq_num_val, packet_buf, packet_size);
+	if(err != CHIAKI_ERR_SUCCESS)
+		return err;
 	if(seq_num)
 		*seq_num = seq_num_val;
 
@@ -1129,9 +1158,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_send_feedback_history_with_event_cou
 		return CHIAKI_ERR_MEMORY;
 	buf[0] = TAKION_PACKET_TYPE_FEEDBACK_HISTORY;
 	*((chiaki_unaligned_uint16_t *)(buf + 1)) = htons(seq_num);
-	// Keep the cloud-direct header identical to the known-good single-pad
-	// path; standard Remote Play sessions advertise the actual event count.
-	buf[3] = takion->cloud_direct ? 0 : event_count;
+	// Cloud-direct keeps the known-good single-pad header; Remote Play encodes count minus one.
+	buf[3] = takion->cloud_direct ? 0 : (event_count ? event_count - 1 : 0);
 	*((chiaki_unaligned_uint32_t *)(buf + 4)) = 0; // key pos
 	*((chiaki_unaligned_uint32_t *)(buf + 8)) = 0; // gmac
 	memcpy(buf + 0xc, payload, payload_size);
@@ -1399,8 +1427,11 @@ static void *takion_thread_func(void *user)
 	chiaki_reorder_queue_set_drop_cb(&takion->data_queue, takion_data_drop, takion);
 
 	// The send buffer size MUST be consistent with the acked seqnums array size in takion_handle_packet_message_data_ack()
-	if(chiaki_takion_send_buffer_init(&takion->send_buffer, takion, TAKION_SEND_BUFFER_SIZE) != CHIAKI_ERR_SUCCESS)
+	if(chiaki_takion_send_buffer_init(&takion->send_buffer, takion, CHIAKI_TAKION_SEND_BUFFER_SIZE) != CHIAKI_ERR_SUCCESS)
 		goto error_reoder_queue;
+	chiaki_mutex_lock(&takion->send_buffer_active_mutex);
+	takion->send_buffer_active = true;
+	chiaki_mutex_unlock(&takion->send_buffer_active_mutex);
 
 
 	if(takion->cb)
@@ -1484,6 +1515,10 @@ static void *takion_thread_func(void *user)
 		takion_handle_packet(takion, resized_buf, received_size);
 	}
 
+	// Other threads (e.g. the heartbeat or an IDR request) may still send data, so stop them from using the send buffer first
+	chiaki_mutex_lock(&takion->send_buffer_active_mutex);
+	takion->send_buffer_active = false;
+	chiaki_mutex_unlock(&takion->send_buffer_active_mutex);
 	chiaki_takion_send_buffer_fini(&takion->send_buffer);
 
 	if(takion->video_queue_initialized)
@@ -1766,7 +1801,7 @@ static void takion_handle_packet_message_data_ack(ChiakiTakion *takion, uint8_t 
 	CHIAKI_LOGV(takion->log, "Takion received data ack with cumulative_seq_num = %#x, a_rwnd = %#x, gap_ack_blocks_count = %#x, dup_tsns_count = %#x",
 			cumulative_seq_num, a_rwnd, gap_ack_blocks_count, dup_tsns_count);
 
-	ChiakiSeqNum32 acked_seq_nums[TAKION_SEND_BUFFER_SIZE];
+	ChiakiSeqNum32 acked_seq_nums[CHIAKI_TAKION_SEND_BUFFER_SIZE];
 	size_t acked_seq_nums_count = 0;
 	chiaki_takion_send_buffer_ack(&takion->send_buffer, cumulative_seq_num, acked_seq_nums, &acked_seq_nums_count);
 

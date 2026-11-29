@@ -213,8 +213,7 @@ error_codec:
 	return CHIAKI_ERR_UNKNOWN;
 }
 
-bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size,
-	int frames_lost, bool frame_recovered, void *user)
+bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
 	(void)frames_lost;
 	(void)frame_recovered;
