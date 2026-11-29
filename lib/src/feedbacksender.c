@@ -31,6 +31,7 @@ static void *feedback_sender_thread_func(void *user);
 static void feedback_sender_send_state(ChiakiFeedbackSender *feedback_sender, uint8_t controller_id, const ChiakiControllerState *state);
 static void feedback_sender_send_history_packet(ChiakiFeedbackSender *feedback_sender, ChiakiSeqNum16 seq_num, uint8_t event_count, const uint8_t *buf, size_t buf_size);
 static void feedback_sender_flush_history_locked(ChiakiFeedbackSender *feedback_sender);
+static void feedback_sender_push_history_event(ChiakiFeedbackSender *feedback_sender, ChiakiFeedbackHistoryEvent *event);
 static void feedback_sender_record_history(ChiakiFeedbackSender *feedback_sender, uint8_t controller_id, const ChiakiControllerState *state_prev, const ChiakiControllerState *state_now);
 
 CHIAKI_EXPORT ChiakiErrorCode chiaki_feedback_sender_init(ChiakiFeedbackSender *feedback_sender, ChiakiTakion *takion)
@@ -236,7 +237,7 @@ static void feedback_sender_send_history_packet(ChiakiFeedbackSender *feedback_s
 	chiaki_takion_send_feedback_history_with_event_count(feedback_sender->takion, seq_num, (uint8_t *)buf, buf_size, event_count);
 }
 
-static void feedback_sender_push_history_event(ChiakiFeedbackSender *feedback_sender, const ChiakiFeedbackHistoryEvent *event)
+static void feedback_sender_push_history_event(ChiakiFeedbackSender *feedback_sender, ChiakiFeedbackHistoryEvent *event)
 {
 	chiaki_feedback_history_buffer_push(&feedback_sender->history_buf, event);
 	feedback_sender->history_seq_num++;
